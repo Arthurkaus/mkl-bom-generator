@@ -36,6 +36,13 @@ def norm(name):
     }
     return M.get(n.upper(), n).strip()
 
+def geo_pn_tubo(cor, tipo):
+    if cor == 'Inox': return 'GTISX-400'
+    if cor == 'Alumínio': return 'GTASX-400'
+    esd = cor in ('Preto','Azul')
+    if tipo == 'T2': return 'GTSX-400ESD' if esd else 'GTSX-400'
+    return 'GTS-400ESD' if esd else 'GTS-400'
+
 # ── Parser ────────────────────────────────────────────────
 class RP(HTMLParser):
     def __init__(self):
@@ -76,30 +83,23 @@ def health():
 @app.route('/gerar-bom', methods=['POST'])
 def gerar_bom():
     data = request.get_json()
-    report_html  = data.get('reportHtml', '')
+    report_html = data.get('reportHtml', '')
     template_b64 = data.get('templateB64', '')
-    nome         = data.get('nome', 'BOM')
-    cor          = data.get('cor', 'Cinza')
-    tipo         = data.get('tipo', 'T1')
-    junta        = data.get('junta', 'Preto')
-    rod_pol      = data.get('rodPol', '')
-    rod_mat      = data.get('rodMat', '')
-    frete        = float(data.get('frete', 0))
-    z_subs       = data.get('zSubs', [])
+    nome = data.get('nome', 'BOM')
+    cor = data.get('cor', 'Cinza')
+    tipo = data.get('tipo', 'T1')
+    junta = data.get('junta', 'Preto')
+    rod_pol = data.get('rodPol', '')
+    rod_mat = data.get('rodMat', '')
+    frete = float(data.get('frete', 0))
+    z_subs = data.get('zSubs', [])
 
     # Parse report
     p = RP(); p.feed(report_html)
 
-    # Determinar tubo
-    def geo_pn_tubo(cor, tipo):
-        if cor == 'Inox': return 'GTISX-400'
-        if cor == 'Alumínio': return 'GTASX-400'
-        esd = cor in ('Preto','Azul')
-        if tipo == 'T2': return 'GTSX-400ESD' if esd else 'GTSX-400'
-        return 'GTS-400ESD' if esd else 'GTS-400'
     tipo_tubo = geo_pn_tubo(cor, tipo)
 
-    # Metragem
+    # Metragem (CUT GOODS → barras de 4000mm)
     tot = defaultdict(float)
     for c in p.cg:
         geo = tipo_tubo if is_tube(c['name']) else norm(c['name'])
@@ -107,7 +107,7 @@ def gerar_bom():
         if geo in METR: tot[geo] += arr * c['qty']
     metr = {pn: math.ceil(t/4000) for pn,t in tot.items()}
 
-    # SKP
+    # SKP (COMPONENT PARTS)
     skp = {}
     for item in p.cp:
         name = item['name'].strip()
@@ -125,7 +125,7 @@ def gerar_bom():
     tmpl_bytes = base64.b64decode(template_b64)
     wb = load_workbook(io.BytesIO(tmpl_bytes))
 
-    # SKP
+    # ── Aba SKP ──
     ws = wb['SKP']
     for row in ws.iter_rows(min_row=1, max_row=ws.max_row, min_col=1, max_col=2):
         for cell in row: cell.value = None
@@ -148,7 +148,6 @@ def gerar_bom():
         arr = math.ceil(c['len']/5)*5
         cut_corr.append({'geo_pn': geo, 'qty': c['qty'], 'len_arr': arr})
 
-    # Agrupar CUT GOODS por PN+len
     cut_map = {}
     for c in cut_corr:
         key = c['geo_pn'] + '|' + str(c['len_arr'])
@@ -168,27 +167,53 @@ def gerar_bom():
     for ci, w in enumerate([6,16,6,18]):
         ws.column_dimensions[ws.cell(1, SC+ci).column_letter].width = w
 
-    # INTERNO e OUTROS UF
+    # ── Abas INTERNO e OUTROS UF ──
+    # Monta lookup: GEO PN normalizado → quantidade
+    skp_upper = {norm(k).upper(): v for k, v in skp.items()}
+
     for sn in ['INTERNO', 'OUTROS UF']:
         if sn not in wb.sheetnames: continue
         wi = wb[sn]
+
+        # Seleções do projeto
         wi['A10'] = cor
         wi['C10'] = tipo if tipo_tubo not in SEM_SUB else ''
         wi['D10'] = junta
         wi['A12'] = rod_pol or ''
         wi['D12'] = rod_mat or ''
-        if frete > 0: wi['F160'] = frete
-        # Substituir VLOOKUPs e recalcular F=D*E
-        for row in wi.iter_rows(min_row=2, max_row=wi.max_row):
-            b, d, e, f_cell = row[1], row[3], row[4], row[5]
-            if not b.value or not isinstance(b.value, str): continue
-            pn = b.value.strip()
-            if e.value and isinstance(e.value, str) and 'VLOOKUP' in e.value:
-                e.value = skp.get(pn, 0)
-            if f_cell.value and isinstance(f_cell.value, str) and f_cell.value.startswith('=D'):
-                dv = d.value if isinstance(d.value, (int,float)) else 0
-                ev = e.value if isinstance(e.value, (int,float)) else 0
-                f_cell.value = round(dv * ev, 4)
+        if frete > 0:
+            wi['F160'] = frete
+
+        # Preencher quantidades por GEO PN (col B)
+        for row in wi.iter_rows(min_row=2, max_row=145):
+            b_cell = row[1]
+            e_cell = row[4]
+            f_cell = row[5]
+
+            b_val = b_cell.value
+            if b_val is None:
+                continue
+            if isinstance(b_val, str) and b_val.startswith('='):
+                geo_pn = tipo_tubo.upper()
+            else:
+                geo_pn = str(b_val).strip().upper()
+
+            if not geo_pn:
+                continue
+
+            qty = skp_upper.get(geo_pn, None)
+            if qty is None:
+                continue
+
+            qty_val = int(qty) if isinstance(qty, float) and qty == int(qty) else round(qty, 3)
+            e_cell.value = qty_val
+
+            d_cell = row[3]
+            d_val = d_cell.value
+            if d_val is None or isinstance(d_val, str):
+                prices = {'GTS-400':60,'GTSX-400':85,'GTS-400ESD':108.75,'GTSX-400ESD':140,'GTISX-400':107.5,'GTASX-400':81.25}
+                d_val = prices.get(tipo_tubo, 0)
+            f_cell.value = f'=D{f_cell.row}*E{f_cell.row}'
 
     # Salvar
     buf = io.BytesIO()
