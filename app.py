@@ -95,7 +95,11 @@ def gerar_bom():
     z_subs = data.get('zSubs', [])
 
     # Parse report
+    if not report_html or not report_html.strip():
+        return jsonify({'error': 'reportHtml vazio'}), 400
     p = RP(); p.feed(report_html)
+    if not p.cp and not p.cg:
+        return jsonify({'error': 'Nenhum item encontrado no report (COMPONENT PARTS / CUT GOODS)'}), 422
 
     tipo_tubo = geo_pn_tubo(cor, tipo)
 
@@ -168,14 +172,11 @@ def gerar_bom():
         ws.column_dimensions[ws.cell(1, SC+ci).column_letter].width = w
 
     # ── Abas INTERNO e OUTROS UF ──
-    # Monta lookup: GEO PN normalizado → quantidade
-    skp_upper = {norm(k).upper(): v for k, v in skp.items()}
-
+    # NÃO escrever E/F: o template já calcula via VLOOKUP na SKP.
+    # Só preencher as seleções do projeto.
     for sn in ['INTERNO', 'OUTROS UF']:
         if sn not in wb.sheetnames: continue
         wi = wb[sn]
-
-        # Seleções do projeto
         wi['A10'] = cor
         wi['C10'] = tipo if tipo_tubo not in SEM_SUB else ''
         wi['D10'] = junta
@@ -184,42 +185,13 @@ def gerar_bom():
         if frete > 0:
             wi['F160'] = frete
 
-        # Preencher quantidades por GEO PN (col B)
-        for row in wi.iter_rows(min_row=2, max_row=145):
-            b_cell = row[1]
-            e_cell = row[4]
-            f_cell = row[5]
-
-            b_val = b_cell.value
-            if b_val is None:
-                continue
-            if isinstance(b_val, str) and b_val.startswith('='):
-                geo_pn = tipo_tubo.upper()
-            else:
-                geo_pn = str(b_val).strip().upper()
-
-            if not geo_pn:
-                continue
-
-            qty = skp_upper.get(geo_pn, None)
-            if qty is None:
-                continue
-
-            qty_val = int(qty) if isinstance(qty, float) and qty == int(qty) else round(qty, 3)
-            e_cell.value = qty_val
-
-            d_cell = row[3]
-            d_val = d_cell.value
-            if d_val is None or isinstance(d_val, str):
-                prices = {'GTS-400':60,'GTSX-400':85,'GTS-400ESD':108.75,'GTSX-400ESD':140,'GTISX-400':107.5,'GTASX-400':81.25}
-                d_val = prices.get(tipo_tubo, 0)
-            f_cell.value = f'=D{f_cell.row}*E{f_cell.row}'
+    # Força o Excel a recalcular todas as fórmulas ao abrir
+    wb.calculation.fullCalcOnLoad = True
 
     # Salvar
     buf = io.BytesIO()
     wb.save(buf)
     buf.seek(0)
-    nome_fmt = re.sub(r'[^a-zA-Z0-9_\-]', '_', nome)
     return send_file(buf, as_attachment=True,
                      download_name=f'{nome} BOM.xlsx',
                      mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
