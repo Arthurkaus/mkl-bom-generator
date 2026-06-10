@@ -1,4 +1,4 @@
-import math, re, base64, io
+import math, re, base64, io, json
 from collections import defaultdict
 from html.parser import HTMLParser
 from flask import Flask, request, jsonify, send_file
@@ -94,18 +94,33 @@ def gerar_bom():
     frete = float(data.get('frete', 0))
     z_subs = data.get('zSubs', [])
 
-    # Parse report
+    # Parse report — aceita JSON {compParts,cutGoods} (ProdBoard) ou HTML cru
     if not report_html or not report_html.strip():
         return jsonify({'error': 'reportHtml vazio'}), 400
-    p = RP(); p.feed(report_html)
-    if not p.cp and not p.cg:
-        return jsonify({'error': 'Nenhum item encontrado no report (COMPONENT PARTS / CUT GOODS)'}), 422
+
+    cp, cg = [], []
+    rh = report_html.strip()
+    if rh[0] in '{[':
+        try:
+            j = json.loads(rh)
+            cp = [{'name': str(x.get('name','')).strip(), 'qty': float(x.get('qty',0))}
+                  for x in j.get('compParts', []) if x.get('name')]
+            cg = [{'name': str(x.get('name','')).strip(), 'qty': float(x.get('qty',0)), 'len': float(x.get('len',0))}
+                  for x in j.get('cutGoods', []) if x.get('name')]
+        except Exception:
+            return jsonify({'error': 'reportHtml JSON inválido'}), 400
+    else:
+        p = RP(); p.feed(report_html)
+        cp, cg = p.cp, p.cg
+
+    if not cp and not cg:
+        return jsonify({'error': 'Nenhum item no report (compParts / cutGoods)'}), 422
 
     tipo_tubo = geo_pn_tubo(cor, tipo)
 
     # Metragem (CUT GOODS → barras de 4000mm)
     tot = defaultdict(float)
-    for c in p.cg:
+    for c in cg:
         geo = tipo_tubo if is_tube(c['name']) else norm(c['name'])
         arr = math.ceil(c['len'] / 5) * 5
         if geo in METR: tot[geo] += arr * c['qty']
@@ -113,7 +128,7 @@ def gerar_bom():
 
     # SKP (COMPONENT PARTS)
     skp = {}
-    for item in p.cp:
+    for item in cp:
         name = item['name'].strip()
         if name.startswith('!'):
             sub = next((z for z in z_subs if z['original'] == name), None)
@@ -147,7 +162,7 @@ def gerar_bom():
         c = ws.cell(1, SC+ci, h); c.fill=hf; c.font=hfont; c.border=br; c.alignment=ctr
 
     cut_corr = []
-    for c in p.cg:
+    for c in cg:
         geo = tipo_tubo if is_tube(c['name']) else norm(c['name'])
         arr = math.ceil(c['len']/5)*5
         cut_corr.append({'geo_pn': geo, 'qty': c['qty'], 'len_arr': arr})
@@ -160,7 +175,7 @@ def gerar_bom():
     cut_sorted = sorted(cut_map.values(), key=lambda x: (x['geo_pn'], -x['len_arr']))
     rows_exp = []
     for item in cut_sorted:
-        for _ in range(item['qty']): rows_exp.append({'pn': item['geo_pn'], 'len': item['len_arr']})
+        for _ in range(int(item['qty'])): rows_exp.append({'pn': item['geo_pn'], 'len': item['len_arr']})
     cur = None; seq = 0
     for ri, rd in enumerate(rows_exp):
         if rd['pn'] != cur: cur = rd['pn']; seq = 1
